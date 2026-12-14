@@ -1,0 +1,109 @@
+name: Build & Sign Sentinel Agent Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Static Multi-OS Binaries
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload_win.outputs.artifact-id }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build Windows & Linux binaries (CGO_ENABLED=0)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -trimpath -o dist/monitor-agent-windows-amd64.exe ./cmd/main.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -trimpath -o dist/monitor-agent-linux-amd64 ./cmd/main.go
+          (cd dist && sha256sum monitor-agent-windows-amd64.exe monitor-agent-linux-amd64 > SHA256SUMS.txt)
+
+      - name: Upload unsigned Windows artifact for SignPath
+        id: upload_win
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-agent-windows-unsigned
+          path: dist/monitor-agent-windows-amd64.exe
+
+      - name: Upload Linux & checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-agent-linux
+          path: |
+            dist/monitor-agent-linux-amd64
+            dist/SHA256SUMS.txt
+
+  sign-windows:
+    name: Authenticode Sign via SignPath Foundation
+    needs: build
+    runs-on: ubuntu-latest
+    if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+    steps:
+      - name: Submit Signing Request to SignPath
+        uses: signpath/github-action-submit-signing-request@v1
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-dist
+
+      - name: Upload signed Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-agent-windows-signed
+          path: signed-dist/monitor-agent-windows-amd64.exe
+
+  release:
+    name: Publish GitHub Release
+    needs: [build, sign-windows]
+    if: always() && needs.build.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: monitor-agent-linux
+          path: release-files
+
+      - name: Download Signed Windows binary (if SignPath enabled)
+        if: needs.sign-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: monitor-agent-windows-signed
+          path: release-files
+
+      - name: Download Unsigned Windows binary (fallback before SignPath approval)
+        if: needs.sign-windows.result != 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: monitor-agent-windows-unsigned
+          path: release-files
+
+      - name: Regenerate SHA256SUMS
+        run: |
+          cd release-files
+          sha256sum monitor-agent-windows-amd64.exe monitor-agent-linux-amd64 > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/monitor-agent-windows-amd64.exe
+            release-files/monitor-agent-linux-amd64
+            release-files/SHA256SUMS.txt

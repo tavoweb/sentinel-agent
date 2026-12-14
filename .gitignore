@@ -1,0 +1,8 @@
+# Binaries
+monitor-agent
+monitor-agent.exe
+monitor-agent-*
+dist/
+bin/
+*.log
+config.json
